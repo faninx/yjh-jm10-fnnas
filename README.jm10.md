@@ -99,7 +99,9 @@ appcenter-cli check trim.ai-runtime-rk3588
 
 ## 已安装系统的补丁与 OTA
 
-最终适配设备树位于 `fnnas/out/patches/dtb/rk3588-yjh-jm10-fnos-hardware-v3.dtb`。两份已编译的声卡模块分别位于 `fnnas/out/patches/rt5651/6.18.18.c1202-trim/` 和 `fnnas/out/patches/rt5651/6.18.18.c1276-trim/`，应根据 `uname -r` 选择。
+仓库提供经过验证的 [JM10 V3 设备树](make-fnnas/dtbs/rockchip/rk3588-yjh-jm10-fnos-hardware-v3.dtb) 和 [SHA256 校验文件](make-fnnas/dtbs/rockchip/rk3588-yjh-jm10-fnos-hardware-v3.dtb.sha256)，可用于单独更新 JM10 的设备树。该文件与完整镜像内的设备树及实机 1.2.1202（6.18.18.c1276-trim）使用的设备树一致，对应 1.2.1011（6.18.18.c1202-trim）和 1.2.1202 的官方 RK3588 设备树具有相同的厂商节点布局。构建脚本仍从指定的官方镜像和 JM10 Armbian 设备树生成适配结果。
+
+本地两份已编译的声卡模块分别位于 `fnnas/out/patches/rt5651/6.18.18.c1202-trim/` 和 `fnnas/out/patches/rt5651/6.18.18.c1276-trim/`，应根据 `uname -r` 选择。
 
 当前实机已安装 V3 DTB、Mali 驱动、RKNN Runtime 和 c1276 声卡模块，并保留了原始启动配置及 DTB 供恢复。可用下列命令检查驱动和飞牛影音的识别结果。
 
@@ -126,4 +128,4 @@ OTA 更新到新内核后，应检查 `/boot/fnEnv.txt` 选中的 JM10 DTB、`/b
 
 成功构建后，在对应内核上安装模块并执行 `depmod -a`，重启或加载 `snd-soc-rt5651`。目前构建脚本支持飞牛 6.18.18 trim 系列，新内核系列需要重新核对源码及 ABI。
 
-板型在 `model_database.conf` 中注册为实验板型（`BUILD=no`），当前使用 `build-jm10` 直接适配官方完整镜像。适配仍在本地仓库，上游默认批量构建尚未接入此流程。
+板型在 `model_database.conf` 中注册为实验板型（`BUILD=no`），当前使用 `build-jm10` 直接适配官方完整镜像。上游默认批量构建尚未接入此流程。
