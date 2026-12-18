@@ -14,7 +14,7 @@ fnnas/out/
 │   └── fnnas_rockchip_yjh-jm10-3588_fnos-1.2.1011_k6.18.18.c1202-trim.img
 └── patches/
     ├── dtb/
-    │   └── rk3588-yjh-jm10-fnos-hardware-v3.dtb
+    │   └── rk3588-yjh-jm10.dtb
     └── rt5651/
         ├── 6.18.18.c1202-trim/snd-soc-rt5651.ko
         └── 6.18.18.c1276-trim/snd-soc-rt5651.ko
@@ -22,7 +22,7 @@ fnnas/out/
 
 每个镜像、设备树及模块均附带同名 `.sha256` 校验文件。正式镜像统一采用 `fnnas_rockchip_<board>_fnos-<version>_k<kernel>.img` 命名。
 
-镜像已集成最终 V3 设备树、Mali 用户态驱动、RKNN Runtime 及匹配内核的 RT5651 模块。完整镜像通过 SHA256、BOOT 和 Btrfs 文件系统检查，挂载后确认 DTB 与实机使用的 V3 逐字节一致。该完整镜像尚未重新刷入实机，以下功能测试在已经升级至 1.2.1202 并安装相同硬件补丁的 JM10 上完成。
+镜像已集成适配后设备树、Mali 用户态驱动、RKNN Runtime 及匹配内核的 RT5651 模块。完整镜像通过 SHA256、BOOT 和 Btrfs 文件系统检查，挂载后确认 DTB 与实机使用的设备树逐字节一致。该完整镜像尚未重新刷入实机，以下功能测试在已经升级至 1.2.1202 并安装相同硬件补丁的 JM10 上完成。
 
 ## 实机验证结果
 
@@ -99,11 +99,13 @@ appcenter-cli check trim.ai-runtime-rk3588
 
 ## 已安装系统的补丁与 OTA
 
-仓库提供经过验证的 [JM10 V3 设备树](make-fnnas/dtbs/rockchip/rk3588-yjh-jm10-fnos-hardware-v3.dtb) 和 [SHA256 校验文件](make-fnnas/dtbs/rockchip/rk3588-yjh-jm10-fnos-hardware-v3.dtb.sha256)，可用于单独更新 JM10 的设备树。该文件与完整镜像内的设备树及实机 1.2.1202（6.18.18.c1276-trim）使用的设备树一致，对应 1.2.1011（6.18.18.c1202-trim）和 1.2.1202 的官方 RK3588 设备树具有相同的厂商节点布局。构建脚本仍从指定的官方镜像和 JM10 Armbian 设备树生成适配结果。
+仓库提供经过验证的 [JM10 设备树](make-fnnas/dtbs/rockchip/rk3588-yjh-jm10.dtb) 和 [SHA256 校验文件](make-fnnas/dtbs/rockchip/rk3588-yjh-jm10.dtb.sha256)，可用于单独更新 JM10 的飞牛设备树。文件名与 `model_database.conf` 和镜像中的设备树一致。该文件与完整镜像内的设备树及实机 1.2.1202（6.18.18.c1276-trim）使用的设备树一致，对应 1.2.1011（6.18.18.c1202-trim）和 1.2.1202 的官方 RK3588 设备树具有相同的厂商节点布局。构建脚本仍从指定的官方镜像和 JM10 Armbian 设备树生成适配结果。
+
+此设备树面向飞牛 6.18.18 trim 内核的厂商 GPU、VPU、RGA 和 NPU 驱动绑定。Armbian 的 `current`、`edge`、`vendor` 和 `legacy` 应使用 [JM10 Armbian 项目](https://github.com/faninx/yjh-jm10-armbian) 内对应内核分支的设备树，以保证驱动绑定和硬件资源描述匹配。
 
 本地两份已编译的声卡模块分别位于 `fnnas/out/patches/rt5651/6.18.18.c1202-trim/` 和 `fnnas/out/patches/rt5651/6.18.18.c1276-trim/`，应根据 `uname -r` 选择。
 
-当前实机已安装 V3 DTB、Mali 驱动、RKNN Runtime 和 c1276 声卡模块，并保留了原始启动配置及 DTB 供恢复。可用下列命令检查驱动和飞牛影音的识别结果。
+实机已安装该 DTB、Mali 驱动、RKNN Runtime 和 c1276 声卡模块，并保留了原始启动配置及 DTB 供恢复。可用下列命令检查驱动和飞牛影音的识别结果。
 
 ```bash
 uname -r
