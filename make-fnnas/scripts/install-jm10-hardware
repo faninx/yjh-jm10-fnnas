@@ -1,0 +1,64 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Populate an already-mounted fnOS ARM64 root filesystem.
+set -euo pipefail
+[[ $# -eq 4 ]] || { echo "Usage: $0 <rootfs> <kernel config> <kernel version> <hardware cache>" >&2; exit 1; }
+rootfs=$(realpath "$1")
+config=$(realpath "$2")
+kernel_version=$3
+cache=$4
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+mkdir -p "$cache/rknn" "$cache/rt5651/$kernel_version"
+cache=$(realpath "$cache")
+
+fetch_verified() {
+    local path=$1 url=$2 sum=$3
+    if [[ ! -s "$path" ]]; then
+        curl -fLsS --retry 3 "$url" -o "$path.part"
+        printf '%s  %s\n' "$sum" "$path.part" | sha256sum -c -
+        mv "$path.part" "$path"
+    fi
+    printf '%s  %s\n' "$sum" "$path" | sha256sum -c -
+}
+
+mali_name=libmali-valhall-g610-g24p0-x11-wayland-gbm_1.9-1_arm64.deb
+fetch_verified "$cache/$mali_name" \
+    "https://github.com/ginkage/libmali-rockchip/releases/download/v1.9-1-04f8711/$mali_name" \
+    b349417e168a2eafb089105ab9a27f496bb75021d7dceba13fa082fca462dea6
+rknn_base=https://raw.githubusercontent.com/airockchip/rknn-toolkit2/2c723177a94fac65cbc036d722907ddbc91980cf
+rknn_api="$rknn_base/rknpu2/runtime/Linux/librknn_api"
+fetch_verified "$cache/rknn/librknnrt.so" "$rknn_api/aarch64/librknnrt.so" \
+    4b6cc575bedf8952b13db4b1190fa3b3d2ac213f00be774ff6ccd19d651970c0
+fetch_verified "$cache/rknn/rknn_api.h" "$rknn_api/include/rknn_api.h" \
+    2d4160cd868efd7b83a72587e411c16d6972da5876e067bd73665cea778ce666
+fetch_verified "$cache/rknn/rknn_custom_op.h" "$rknn_api/include/rknn_custom_op.h" \
+    af5983da0ca244ca31dc3162aa683322b0285531196c7a770f29cd2e3b8ccaa6
+fetch_verified "$cache/rknn/rknn_matmul_api.h" "$rknn_api/include/rknn_matmul_api.h" \
+    aaadd9a7118de30a06b222996b6731db77095d00f5931a7a98c83a67f14a4d42
+fetch_verified "$cache/rknn/LICENSE" "$rknn_base/LICENSE" \
+    d005b4a9a787ac1023fc7d353d9f263047e892b4edb9207303915e4a29b93c8e
+
+rt5651_dir="$cache/rt5651/$kernel_version"
+module="$rt5651_dir/snd-soc-rt5651.ko"
+if [[ ! -s "$module" ]]; then
+    "$script_dir/build-jm10-rt5651" "$rootfs/usr/src/linux-headers-$kernel_version" \
+        "$config" "$rt5651_dir" "${JM10_RT5651_SOURCE_DIR:-}"
+fi
+(cd "$rt5651_dir" && sha256sum -c snd-soc-rt5651.ko.sha256)
+[[ $(modinfo -F vermagic "$module") == "$kernel_version SMP mod_unload aarch64" ]] ||
+    { echo "RT5651 module ABI does not match $kernel_version" >&2; exit 1; }
+install -D -m 644 "$module" "$rootfs/usr/lib/modules/$kernel_version/updates/jm10/snd-soc-rt5651.ko"
+# The official modules tree may contain an unused dangling alternatives link.
+# Check the actual indexed module after depmod even if it reports that warning.
+chroot "$rootfs" /usr/sbin/depmod -a "$kernel_version" || true
+chroot "$rootfs" /usr/sbin/modinfo -k "$kernel_version" snd-soc-rt5651 >/dev/null
+
+install -D -m 644 "$cache/$mali_name" "$rootfs/tmp/$mali_name"
+chroot "$rootfs" /usr/bin/dpkg -i "/tmp/$mali_name"
+rm -f "$rootfs/tmp/$mali_name"
+chroot "$rootfs" /usr/sbin/ldconfig
+
+install -D -m 755 "$cache/rknn/librknnrt.so" "$rootfs/opt/jm10-rknn/lib/librknnrt.so"
+install -d "$rootfs/opt/jm10-rknn/include"
+install -m 644 "$cache/rknn/"*.h "$rootfs/opt/jm10-rknn/include/"
+install -m 644 "$cache/rknn/LICENSE" "$rootfs/opt/jm10-rknn/LICENSE"

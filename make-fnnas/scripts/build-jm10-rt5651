@@ -1,0 +1,54 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Build the missing RT5651 codec against the official fnOS kernel headers.
+set -euo pipefail
+
+[[ $# -ge 3 && $# -le 5 ]] || { echo "Usage: $0 <kernel headers directory> <kernel config> <output directory> [source directory] [IRQ patch]" >&2; exit 1; }
+headers=$(realpath "$1")
+config=$(realpath "$2")
+output=$3
+local_source=${4:-}
+if [[ -n "$local_source" ]]; then
+    local_source=$(realpath "$local_source")
+fi
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+irq_patch=$(realpath "${5:-$script_dir/../../../armbian-build/userpatches/kernel/archive/rockchip64-6.18/general-ASoC-rt5651-skip-missing-irq.patch}")
+[[ -s "$headers/Module.symvers" && -s "$config" && -s "$irq_patch" ]] ||
+    { echo "Missing kernel headers, config or JM10 IRQ fix." >&2; exit 1; }
+kernel_release=$(sed -n 's/^#define UTS_RELEASE "\(.*\)"/\1/p' "$headers/include/generated/utsrelease.h")
+[[ "$kernel_release" =~ ^6\.18\.18\.c[0-9]+-trim$ ]] ||
+    { echo "Expected the official fnOS 6.18.18 trim kernel headers." >&2; exit 1; }
+
+mkdir -p "$output"
+output=$(realpath "$output")
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+mkdir -p "$work/headers" "$work/source/sound/soc/codecs"
+cp -a "$headers/." "$work/headers/"
+cp -p "$config" "$work/headers/.config"
+codec_dir="$work/source/sound/soc/codecs"
+cd "$codec_dir"
+
+base=https://raw.githubusercontent.com/gregkh/linux/v6.18.18/sound/soc/codecs
+for file in rt5651.c rt5651.h rl6231.h; do
+    if [[ -n "$local_source" ]]; then
+        cp "$local_source/$file" "$file"
+    else
+        curl -fLsS --retry 2 "$base/$file" -o "$file"
+    fi
+done
+sha256sum -c <<'SUMS'
+725236b93232fa880ae0a8a328250c8d4c33de45146548d2559005814a3bb30e  rt5651.c
+d636766d333fb5ffbf0898f4f226140784e8ac350bdd3be1b7db6a2d5f3a03b6  rt5651.h
+c57abf5ffe4a6f6c80d745d5fa23393aa3eb8fd71c14cfa2f332098750f959dd  rl6231.h
+SUMS
+
+(cd "$work/source" && patch -p1 < "$irq_patch")
+printf 'obj-m += snd-soc-rt5651.o\nsnd-soc-rt5651-y := rt5651.o\n' > Makefile
+make -C "$work/headers" M="$codec_dir" ARCH=arm64 modules
+
+modinfo snd-soc-rt5651.ko
+[[ $(modinfo -F vermagic snd-soc-rt5651.ko) == "$kernel_release SMP mod_unload aarch64" ]] ||
+    { echo "Unexpected module ABI." >&2; exit 1; }
+install -m 644 snd-soc-rt5651.ko "$output/"
+(cd "$output" && sha256sum snd-soc-rt5651.ko > snd-soc-rt5651.ko.sha256)

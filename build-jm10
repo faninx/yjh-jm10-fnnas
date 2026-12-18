@@ -1,0 +1,188 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Retarget an official Rockchip fnOS disk image to the Yijiahe JM10.
+set -euo pipefail
+
+fail() {
+    echo "JM10: $*" >&2
+    exit 1
+}
+
+[[ $# -eq 3 ]] || fail "Usage: sudo ./build-jm10 <official.img[.gz]> <linux-dtb-current.deb> <linux-u-boot-jm10-current.deb>"
+[[ $(uname -s) == Linux && $EUID -eq 0 ]] || fail "Run on Linux as root (loop devices and filesystem mounts are required)."
+
+source_image=$(realpath "$1")
+dtb_deb=$(realpath "$2")
+uboot_deb=$(realpath "$3")
+[[ -f "$source_image" && -f "$dtb_deb" && -f "$uboot_deb" ]] || fail "Input image or Debian package is missing."
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+board=yjh-jm10-3588
+model_db="$repo/make-fnnas/fnnas-files/common-files/etc/model_database.conf"
+board_conf=$(awk -F: -v board="$board" '{value=$14; gsub(/ /,"",value); if (value==board) {print; exit}}' "$model_db" | tr -d ' ')
+[[ -n "$board_conf" ]] || fail "Board is missing from model_database.conf."
+IFS=: read -r _ _ soc dtb_name _ mainline_uboot bootloader _ _ platform _ boot_conf _ _ _ <<< "$board_conf"
+[[ "$soc" == rk3588 && "$platform" == rockchip && "$boot_conf" == fnEnv.txt ]] ||
+    fail "Unexpected model database entry for $board."
+
+for tool in dpkg-deb fdtget fdtput parted losetup blkid mount mountpoint umount sha256sum python3 modinfo chroot; do
+    command -v "$tool" >/dev/null || fail "Required tool is missing: $tool"
+done
+
+output_dir="$repo/fnnas/out/images"
+mkdir -p "$output_dir"
+work_dir=$(mktemp -d)
+image=$(mktemp "$output_dir/.jm10-XXXXXX.img")
+boot_mount="$work_dir/boot"
+root_mount="$work_dir/root"
+loop=
+
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if mountpoint -q "$boot_mount"; then
+        umount "$boot_mount" || { echo "JM10: Unable to unmount $boot_mount" >&2; exit 1; }
+    fi
+    if mountpoint -q "$root_mount"; then
+        umount "$root_mount" || { echo "JM10: Unable to unmount $root_mount" >&2; exit 1; }
+    fi
+    if [[ -n "$loop" ]]; then
+        losetup -d "$loop" || { echo "JM10: Unable to detach $loop" >&2; exit 1; }
+    fi
+    rm -f -- "$image"
+    rm -rf -- "$work_dir"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir -p "$boot_mount" "$root_mount" "$work_dir/dtb" "$work_dir/uboot"
+
+echo "Extracting JM10 device tree and bootloader from Armbian packages"
+dpkg-deb -x "$dtb_deb" "$work_dir/dtb"
+dpkg-deb -x "$uboot_deb" "$work_dir/uboot"
+mapfile -t dtbs < <(find "$work_dir/dtb" -type f -name "$dtb_name")
+mapfile -t bootloaders < <(find "$work_dir/uboot" -type f -name "$bootloader")
+mapfile -t mainline_uboots < <(find "$work_dir/uboot" -type f -name "$mainline_uboot")
+[[ ${#dtbs[@]} -eq 1 && ${#bootloaders[@]} -eq 1 && ${#mainline_uboots[@]} -eq 1 ]] ||
+    fail "Expected exactly one JM10 DTB, idbloader.img and u-boot.itb."
+dtb=${dtbs[0]}
+idb=${bootloaders[0]}
+uboot=${mainline_uboots[0]}
+[[ $(fdtget -t s "$dtb" / compatible) == 'yijiahe,jm10 rockchip,rk3588' ]] ||
+    fail "The device tree does not identify the Yijiahe JM10."
+
+echo "Copying official fnOS image"
+case "$source_image" in
+    *.img.gz)
+        if [[ ${source_image##*/} == fnos_Mainland-PE_arm_1.2.1011_cm3588-nas_3132.img.gz ]]; then
+            printf 'e2bca28c398280eac1e906af0edd580c  %s\n' "$source_image" | md5sum -c -
+        fi
+        gzip -dc "$source_image" | dd of="$image" bs=4M iflag=fullblock conv=sparse status=none
+        ;;
+    *.img) cp --sparse=always --reflink=auto "$source_image" "$image" ;;
+    *) fail "Expected an uncompressed .img or .img.gz." ;;
+esac
+
+partition_table=$(parted -sm "$image" unit s print)
+read -r sector_size table_type < <(awk -F: 'NR==2 {print $4, $6}' <<< "$partition_table")
+[[ "$sector_size" == 512 && "$table_type" == gpt ]] || fail "Expected a 512-byte-sector GPT Rockchip image."
+boot_start=$(awk -F: '$1==1 {sub(/s$/,"",$2); print $2}' <<< "$partition_table")
+[[ "$boot_start" =~ ^[0-9]+$ && "$boot_start" -ge 32768 ]] || fail "Insufficient reserved space before partition 1."
+[[ $(stat -c %s "$idb") -le $(((16384 - 64) * 512)) &&
+   $(stat -c %s "$uboot") -le $(((boot_start - 16384) * 512)) ]] ||
+    fail "Bootloader files exceed the reserved Rockchip boot area."
+
+# The normal Rockchip path in renas writes idbloader at LBA 64 and U-Boot at
+# LBA 16384. Clear the donor's bootloader area without touching its GPT.
+dd if=/dev/zero of="$image" bs=512 seek=64 count="$((boot_start - 64))" conv=notrunc status=none
+dd if="$idb" of="$image" bs=512 seek=64 conv=notrunc,fsync status=none
+dd if="$uboot" of="$image" bs=512 seek=16384 conv=notrunc,fsync status=none
+
+loop=$(losetup -Pf --show "$image")
+for partition in 1 2; do
+    node="${loop}p${partition}"
+    sysfs="/sys/class/block/${node##*/}/dev"
+    [[ -r "$sysfs" ]] || fail "Cannot locate partition $node."
+    # Docker Desktop may omit device nodes created after the container starts.
+    if [[ ! -b "$node" ]]; then
+        IFS=: read -r major minor < "$sysfs"
+        mknod "$node" b "$major" "$minor"
+    fi
+done
+[[ $(blkid -s TYPE -o value "${loop}p1") == ext4 &&
+   $(blkid -s TYPE -o value "${loop}p2") == btrfs ]] ||
+    fail "Expected the official EXT4 boot and Btrfs root layout."
+mount "${loop}p1" "$boot_mount"
+mount "${loop}p2" "$root_mount"
+
+fnenv="$boot_mount/$boot_conf"
+[[ -f "$fnenv" && -f "$boot_mount/boot.scr" && -f "$root_mount/usr/trim/etc/version" ]] ||
+    fail "The source image lacks the native fnOS Rockchip boot files."
+fnos_version=$(tr -d '[:space:]' < "$root_mount/usr/trim/etc/version")
+kernel_file=$(sed -n 's/^kernelfile=//p' "$fnenv")
+kernel_version=${kernel_file#vmlinuz-}
+[[ "$fnos_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ &&
+   "$kernel_version" =~ ^6\.18\.[0-9]+(\.[[:alnum:]]+)?-trim$ &&
+   -s "$boot_mount/$kernel_file" &&
+   -d "$root_mount/usr/lib/modules/$kernel_version" ]] ||
+    fail "Expected a matching official fnOS 6.18 ARM64 kernel and modules."
+kernel_config="$boot_mount/config-$kernel_version"
+for option in BTRFS_FS EXT4_FS MMC_SDHCI_OF_DWCMSHC; do
+    grep -qx "CONFIG_${option}=y" "$kernel_config" ||
+        fail "Native boot requires CONFIG_${option}=y in the official kernel."
+done
+
+echo "Adapting fnOS $fnos_version using its native kernel $kernel_version"
+donor_dtb=$(sed -n 's/^fdtfile=//p' "$fnenv")
+[[ "$donor_dtb" == rockchip/rk3588-*.dtb && -s "$boot_mount/dtb/$donor_dtb" ]] ||
+    fail "The source image must be for a Rockchip RK3588 device."
+"$repo/make-fnnas/scripts/patch-jm10-gpu" "$dtb" "$work_dir/$dtb_name"
+"$repo/make-fnnas/scripts/patch-jm10-media.py" "$work_dir/$dtb_name" \
+    "$boot_mount/dtb/$donor_dtb" "$work_dir/jm10-media.dtb"
+dtb="$work_dir/jm10-media.dtb"
+install -m 644 "$dtb" "$boot_mount/dtb/rockchip/$dtb_name"
+# Keep the custom DTB available to the native kernel package's sync-dtb hook.
+kernel_dtb_dir="$root_mount/usr/lib/linux-image-$kernel_version/rockchip"
+[[ -d "$kernel_dtb_dir" ]] || fail "Official kernel DTB directory is missing."
+install -m 644 "$dtb" "$kernel_dtb_dir/$dtb_name"
+
+sed -i "s|^fdtfile=.*|fdtfile=rockchip/$dtb_name|; /^soc=/d" "$fnenv"
+printf '\nsoc=rk3588\n' >> "$fnenv"
+grep -qx "fdtfile=rockchip/$dtb_name" "$fnenv" || fail "Failed to select the JM10 device tree."
+cmp "$dtb" "$boot_mount/dtb/rockchip/$dtb_name"
+cmp "$dtb" "$kernel_dtb_dir/$dtb_name"
+
+# Keep the platform metadata from the official image while identifying the
+# actual board. This also avoids presenting the donor model to device services.
+if [[ -f "$root_mount/etc/device_info/boot_board" ]]; then
+    printf '%s\n' "$board" > "$root_mount/etc/device_info/boot_board"
+fi
+
+# The JM10 AP6275P module uses Broadcom PCIe Wi-Fi.
+if [[ -s "$root_mount/usr/lib/firmware/brcm/brcmfmac43752-pcie.bin" ]] &&
+    grep -qx 'CONFIG_BRCMFMAC=m' "$kernel_config"; then
+    mkdir -p "$root_mount/etc/modules-load.d"
+    printf 'brcmfmac\n' > "$root_mount/etc/modules-load.d/jm10-wifi.conf"
+fi
+
+# Install the tested user-space acceleration drivers and the codec module for
+# the exact kernel release. Keep the RKNN runtime isolated from fnOS apps.
+hardware_dir="${JM10_HARDWARE_DIR:-$repo/fnnas/hardware}"
+"$repo/make-fnnas/scripts/install-jm10-hardware" "$root_mount" "$kernel_config" \
+    "$kernel_version" "$hardware_dir"
+
+sync
+umount "$boot_mount" "$root_mount"
+losetup -d "$loop"
+loop=
+
+# Verify the raw bootloader bytes before making the image available.
+cmp -n "$(stat -c %s "$idb")" -i 0:32768 "$idb" "$image"
+cmp -n "$(stat -c %s "$uboot")" -i 0:8388608 "$uboot" "$image"
+
+filename="fnnas_rockchip_${board}_fnos-${fnos_version}_k${kernel_version}.img"
+[[ ! -e "$output_dir/$filename" ]] || fail "Output already exists: $output_dir/$filename"
+mv "$image" "$output_dir/$filename"
+(cd "$output_dir" && sha256sum "$filename" > "$filename.sha256")
+echo "Built $output_dir/$filename"

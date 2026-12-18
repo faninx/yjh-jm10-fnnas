@@ -1,0 +1,65 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Adapt the JM10 mainline GPU node to the native fnOS Rockchip CSF driver.
+set -euo pipefail
+
+[[ $# -eq 2 ]] || { echo "Usage: $0 <JM10 mainline DTB> <fnOS JM10 DTB>" >&2; exit 1; }
+source_dtb=$1
+output_dtb=$2
+gpu=/gpu@fb000000
+
+fail() {
+    echo "JM10 GPU: $*" >&2
+    exit 1
+}
+
+[[ $(fdtget -t s "$source_dtb" / compatible) == 'yijiahe,jm10 rockchip,rk3588' ]] ||
+    fail "Input is not the JM10 device tree."
+[[ $(fdtget -t s "$source_dtb" "$gpu" compatible) == 'rockchip,rk3588-mali arm,mali-valhall-csf' &&
+   $(fdtget -t s "$source_dtb" "$gpu" clock-names) == 'core coregroup stacks' &&
+   $(fdtget -t s "$source_dtb" "$gpu" interrupt-names) == 'job mmu gpu' ]] ||
+    fail "Unexpected mainline GPU binding."
+
+# Read the board's existing phandles and clock/interrupt identifiers. The
+# vendor CSF binding uses the same hardware with a different resource order.
+read -ra clocks <<< "$(fdtget -t x "$source_dtb" "$gpu" clocks)"
+read -ra assigned_clock <<< "$(fdtget -t x "$source_dtb" "$gpu" assigned-clocks)"
+read -ra interrupts <<< "$(fdtget -t x "$source_dtb" "$gpu" interrupts)"
+[[ ${#clocks[@]} -eq 6 && ${#assigned_clock[@]} -eq 2 && ${#interrupts[@]} -eq 12 ]] ||
+    fail "Unexpected GPU clock or interrupt cell count."
+core_supply=$(fdtget -t x "$source_dtb" "$gpu" mali-supply)
+mem_supply=$(fdtget -t x "$source_dtb" "$gpu" sram-supply)
+[[ "$core_supply" == "$mem_supply" ]] || fail "Unexpected JM10 GPU regulator arrangement."
+opp_table=$(fdtget -t s "$source_dtb" /__symbols__ gpu_opp_table)
+[[ $(fdtget -t x "$source_dtb" "$opp_table" phandle) == "$(fdtget -t x "$source_dtb" "$gpu" operating-points-v2)" ]] ||
+    fail "GPU OPP table reference does not match."
+
+# Work on a temporary copy so a failed patch never leaves a partial DTB.
+tmp_dtb=$(mktemp "${output_dtb}.XXXXXX")
+trap 'rm -f -- "$tmp_dtb"' EXIT
+cp "$source_dtb" "$tmp_dtb"
+
+# The layout below matches the GPU node shipped by fnOS 1.2.1011 on
+# RK3588 (CM3588 NAS). Phandles and voltage ranges come from JM10 itself.
+fdtput -t s "$tmp_dtb" "$gpu" compatible rockchip,rk3588-mali-csf arm,mali-valhall
+fdtput -t x "$tmp_dtb" "$gpu" clocks "${assigned_clock[@]}" "${clocks[@]:2:4}" "${clocks[@]:0:2}"
+fdtput -t s "$tmp_dtb" "$gpu" clock-names clk_mali clk_gpu_coregroup clk_gpu_stacks clk_gpu
+fdtput -t x "$tmp_dtb" "$gpu" interrupts "${interrupts[@]:8:4}" "${interrupts[@]:4:4}" "${interrupts[@]:0:4}"
+fdtput -t s "$tmp_dtb" "$gpu" interrupt-names GPU MMU JOB
+fdtput -t x "$tmp_dtb" "$gpu" mem-supply "$mem_supply"
+fdtput -t u "$tmp_dtb" "$gpu" upthreshold 60
+fdtput -t u "$tmp_dtb" "$gpu" downdifferential 30
+fdtput -t u "$tmp_dtb" "$gpu" power-off-delay-ms 200
+
+# The CSF driver consumes core and memory voltage ranges. Both supplies on JM10
+# reference the same PMIC regulator, so reuse the original range for each.
+while IFS= read -r opp; do
+    read -ra voltage <<< "$(fdtget -t u "$source_dtb" "$opp_table/$opp" opp-microvolt)"
+    [[ ${#voltage[@]} -eq 3 ]] || fail "Unexpected voltage range at $opp."
+    fdtput -t u "$tmp_dtb" "$opp_table/$opp" opp-microvolt "${voltage[@]}" "${voltage[@]}"
+done < <(fdtget -l "$source_dtb" "$opp_table")
+
+[[ $(fdtget -t s "$tmp_dtb" "$gpu" compatible) == 'rockchip,rk3588-mali-csf arm,mali-valhall' ]] ||
+    fail "GPU compatibility patch failed."
+chmod 644 "$tmp_dtb"
+mv "$tmp_dtb" "$output_dtb"
